@@ -1,7 +1,7 @@
 from __future__ import unicode_literals
 from flask import Flask, request, render_template, abort, jsonify, make_response, Response, json
 from flask_restful import Resource, Api
-import importlib,newsgetdata,constructmodel,newsrecommend
+import importlib,newsgetdata,constructmodel,newsrecommend,reranker
 import tensorflow as tf
 import numpy as np
 import pandas as pd
@@ -38,6 +38,11 @@ models = instanceConstructmodel.generateTwoTowerModels(
 ))
 docEmbeddings = instanceGetdata.extractEmbedding(models['docModel'], needData['UniquedTokens']['Doc'])
 faissIndex = instanceRecommend.generateRecommendModel(docEmbeddings=docEmbeddings['normalized'])
+# Stage-2 cross-encoder reranker (Qwen/Qwen3-Reranker-0.6B)
+instanceReranker = reranker.Qwen3Reranker(
+    model_name='Qwen/Qwen3-Reranker-0.6B',
+    batch_size=8,
+)
 
 
 #if not app.debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
@@ -53,16 +58,21 @@ class apiresource_recommend(Resource):
         with open('qualified_token.txt') as f:
             qualified_token = f.readlines()
         settings.setdefault('batch_size', 32)
+        settings.setdefault('rerank_topk', 50)
+        settings.setdefault('use_reranker', True)
         settings.setdefault('qualified_token', qualified_token[0])
         self.settings = settings
         self.docEmbeddings = docEmbeddings
         self.faissIndex = faissIndex
+        self.reranker = instanceReranker
 
     def get(self):
         query = request.args.get('query', None)
         if isinstance(query,str):
             query = query.strip()
         onestage = request.args.get('onestage', False)
+        use_reranker = str(request.args.get('rerank', self.settings['use_reranker'])).lower() in ('true', '1', 'yes')
+        rerank_topk = int(request.args.get('rerank_topk', self.settings['rerank_topk']))
         showtrainingdata = request.args.get('showtrainingdata', False)
         self.req_token = request.args.get('token', None)
         inhtml = request.args.get('inhtml', False)
@@ -109,7 +119,13 @@ class apiresource_recommend(Resource):
         #    rankingRes[col] = rankingRes[col].round(decimals=3).astype('float16')
             rankingRes[col] = rankingRes[col].apply(lambda x: round(x,3))#.astype('float16')
         rankingRes = rankingRes.sort_values(by=probColumns, ascending=False)
-        displayRes = rankingRes
+        # Stage 2: Cross-encoder rerank over top candidates from stage-1 retrieval + initial ranking
+        if not showtrainingdata and not onestage and use_reranker and isinstance(query, str) and query:
+            stage2Candidates = rankingRes.head(rerank_topk)
+            displayRes = self.reranking(query=query, candidate_df=stage2Candidates)
+            displayRes['rerank_score'] = displayRes['rerank_score'].apply(lambda x: round(float(x), 4))
+        else:
+            displayRes = rankingRes
 
         if inhtml!=False:
             headers = {'Content-Type': 'text/html'}
@@ -146,6 +162,19 @@ class apiresource_recommend(Resource):
             logits=predLogits, pairedDF=pairedDF #retrievalRes['searchResDf']
         )['comparedf']
         return rankingRes
+
+    def reranking(self, query, candidate_df, top_k=None):
+        """
+        Stage 2: Cross-encoder reranking using Qwen/Qwen3-Reranker-0.6B.
+        Uses cross-attention over (query, document) pairs with a stance-aware instruction.
+        """
+        return self.reranker.rerank(
+            query=query,
+            candidate_df=candidate_df,
+            text_col='News_FullTitleContent',
+            top_k=top_k,
+            score_col='rerank_score',
+        )
 
 
 api.add_resource(apiresource_recommend, '/search')
